@@ -230,7 +230,65 @@ namespace LF::detail
         SummonTo(actor, RE::PlayerCharacter::GetSingleton(), [a_slot, a_tries]() {
             auto a = ActorOf(a_slot);
             if (NextToPlayer(a)) {
-                ScheduleUpdate(a_slot, false, true);
+                // A fresh slot is enabled in the storage cell before its first move. If it had no 3D
+                // there, that first move creates its skeleton without the disable/enable cycle that
+                // SummonTo uses for an already-loaded actor. Rebuild it once after arrival so its
+                // animation graph and body start from the same clean 3D state as a Storage re-summon.
+                // The normal lite pass follows the rebuild to re-apply node overrides / overlays.
+                auto chain = Papyrus::Chain::Make();
+                auto rebuilt = std::make_shared<bool>(false);
+                chain->Then([a](Papyrus::Done d) {
+                    WaitLoaded(a, 40, d);
+                    return true;
+                });
+                chain->Then([a, rebuilt](Papyrus::Done d) {
+                    *rebuilt = a->Is3DLoaded() && !a->IsDisabled();
+                    if (!*rebuilt) {
+                        d(Papyrus::Variable{});
+                        return true;
+                    }
+                    return Papyrus::CallMethod(a, "ObjectReference", "Disable", d, false);
+                });
+                chain->Then([rebuilt](Papyrus::Done d) {
+                    if (!*rebuilt) {
+                        d(Papyrus::Variable{});
+                        return true;
+                    }
+                    return WaitStep(kSettle)(d);
+                });
+                chain->Then([a, rebuilt](Papyrus::Done d) {
+                    if (!*rebuilt) {
+                        d(Papyrus::Variable{});
+                        return true;
+                    }
+                    return Papyrus::CallMethod(a, "ObjectReference", "Enable", d, false);
+                });
+                chain->Then([a, rebuilt](Papyrus::Done d) {
+                    if (!*rebuilt) {
+                        d(Papyrus::Variable{});
+                        return true;
+                    }
+                    WaitLoaded(a, 40, d);
+                    return true;
+                });
+                chain->Then([rebuilt](Papyrus::Done d) {
+                    if (!*rebuilt) {
+                        d(Papyrus::Variable{});
+                        return true;
+                    }
+                    return WaitStep(kPhysicsSettle)(d);
+                });
+                chain->ThenDo([a_slot, rebuilt, name = DisplayName(a)]() {
+                    OnMain([a_slot, rebuilt, name]() {
+                        if (*rebuilt) {
+                            Out(std::format("{} - first summon: rebuilt 3D after arrival (animation / body initialization)", name));
+                        } else {
+                            Out(std::format("{} - first summon: 3D rebuild skipped (no loaded 3D)", name));
+                        }
+                        ScheduleUpdate(a_slot, false, true);
+                    });
+                });
+                chain->Run();
             } else if (a_tries > 0) {
                 Out(std::format("{} is not next to you yet - summoning again", DisplayName(a)));
                 After(0.25f, [a_slot, a_tries]() { SummonUntilArrived(a_slot, a_tries - 1); });
